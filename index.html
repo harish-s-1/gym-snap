@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gym Snap</title>
+<meta name="theme-color" content="#1f9d55">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root{--bg:#f7f7f5;--card:#fff;--ink:#181818;--mute:#6b6b6b;--off:#e4e4df;--on:#1f9d55}
+@media(prefers-color-scheme:dark){:root{--bg:#121212;--card:#1d1d1d;--ink:#eee;--mute:#9a9a9a;--off:#2c2c2c;--on:#3fcf7a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+main{max-width:440px;margin:auto;padding:20px 16px}
+h1{font-size:20px;margin:0 0 14px}h2{font-size:14px;color:var(--mute);margin:22px 0 8px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.stats div{background:var(--card);border-radius:12px;padding:10px;text-align:center;color:var(--mute);font-size:12px}
+.stats b{display:block;font-size:26px;color:var(--ink)}
+[hidden]{display:none!important}
+button.snap{width:100%;border:0;font:inherit;font-weight:700}
+video{width:100%;max-height:65vh;border-radius:8px;background:#000}
+.snap{display:block;margin-top:14px;padding:16px;border-radius:14px;background:var(--on);color:#08130c;text-align:center;font-weight:700;cursor:pointer}
+.snap.busy{opacity:.5;pointer-events:none}
+.snap input{position:absolute;opacity:0;width:1px;height:1px}
+#msg{min-height:20px;margin:8px 0 0;font-size:13px;color:var(--mute);text-align:center}
+#heat{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,1fr);grid-template-columns:repeat(16,1fr);gap:3px}
+#heat button{aspect-ratio:1;border:0;padding:0;border-radius:3px;background:var(--off)}
+#heat button.on{background:var(--on);cursor:pointer}
+#heat button.today{outline:2px solid var(--ink)}
+#heat button.future{visibility:hidden}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#grid button{border:0;padding:0;background:var(--card);border-radius:8px;overflow:hidden;aspect-ratio:1;position:relative}
+#grid img{width:100%;height:100%;object-fit:cover;display:block}
+#grid span{position:absolute;left:4px;bottom:4px;font-size:11px;background:#000a;color:#fff;border-radius:4px;padding:1px 5px}
+dialog{border:0;border-radius:14px;padding:12px;background:var(--card);color:var(--ink);width:min(92vw,420px)}
+dialog img{width:100%;max-height:65vh;object-fit:contain;border-radius:8px}
+dialog div{display:flex;justify-content:space-between;margin-top:8px}
+dialog button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--off);background:none;color:inherit}
+</style>
+</head>
+<body>
+<main>
+<h1>Gym Snap</h1>
+<div class="stats">
+<div><b id="cur">0</b>day streak</div>
+<div><b id="best">0</b>best streak</div>
+<div><b id="total">0</b>sessions</div>
+</div>
+<button class="snap busy" id="live">📸 Snap today's session</button>
+<label class="snap" id="btn" hidden>📸 Open phone camera<input id="cam" type="file" accept="image/*" capture="environment"></label>
+<p id="msg">Loading…</p>
+<h2>Last 16 weeks</h2>
+<div id="heat"></div>
+<h2>Recent snaps</h2>
+<div id="grid"></div>
+</main>
+<dialog id="shoot"><video id="video" playsinline muted autoplay></video><div><button id="cancel">Cancel</button><button id="flip">Flip</button><button id="capture" disabled>Capture</button></div></dialog>
+<dialog id="view"><img id="big" alt="Gym snap"><p id="when"></p><div><button id="del">Delete</button><button id="close">Close</button></div></dialog>
+<script>
+const $=i=>document.getElementById(i);
+const key=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+const add=(d,n)=>new Date(d.getFullYear(),d.getMonth(),d.getDate()+n);
+const label=k=>new Date(k+'T00:00').toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'});
+// Photos are kept on this phone only, in the browser's IndexedDB
+const urls=new WeakMap(),src=s=>urls.get(s.blob)||urls.set(s.blob,URL.createObjectURL(s.blob)).get(s.blob);
+let snaps={},db,open,armed=false;
+const done=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const store=mode=>db.transaction('snaps',mode).objectStore('snaps');
+const write=act=>new Promise((ok,no)=>{const t=db.transaction('snaps','readwrite');act(t.objectStore('snaps'));t.oncomplete=ok;t.onabort=()=>no(t.error)});
+
+function render(){
+  const now=new Date(),today=key(now),days=Object.keys(snaps).sort();
+  let best=0,run=0,prev;
+  for(const k of days){run=prev&&key(add(new Date(prev+'T00:00'),1))===k?run+1:1;best=Math.max(best,run);prev=k}
+  let cur=0,d=snaps[today]?now:add(now,-1);
+  while(snaps[key(d)]){cur++;d=add(d,-1)}
+  $('cur').textContent=cur;$('best').textContent=best;$('total').textContent=days.length;
+
+  const start=add(now,-((now.getDay()+6)%7)-15*7);
+  $('heat').replaceChildren(...Array.from({length:112},(_,i)=>{
+    const k=key(add(start,i)),c=document.createElement('button');
+    c.className=(snaps[k]?'on ':'')+(k===today?'today ':'')+(k>today?'future':'');
+    c.setAttribute('aria-label',label(k)+(snaps[k]?', trained':', no snap'));
+    c.title=label(k);
+    if(snaps[k])c.onclick=()=>show(k);
+    return c}));
+
+  $('grid').replaceChildren(...days.slice(-9).reverse().map(k=>{
+    const b=document.createElement('button'),im=new Image(),t=document.createElement('span');
+    im.src=src(snaps[k]);im.alt='Snap from '+label(k);t.textContent=label(k).replace(/,? \d{4}$/,'');
+    b.append(im,t);b.onclick=()=>show(k);return b}));
+}
+function show(k){open=k;armed=false;$('del').textContent='Delete';$('big').src=src(snaps[k]);$('when').textContent=label(k);$('view').showModal()}
+$('close').onclick=()=>$('view').close();
+$('del').onclick=async()=>{
+  if(!armed){armed=true;$('del').textContent='Tap again to delete';return}
+  $('view').close();
+  try{await write(s=>s.delete(open));delete snaps[open];render()}
+  catch(e){$('msg').textContent='Could not delete. Try again.'}
+};
+
+const busy=on=>['live','btn'].forEach(i=>$(i).classList.toggle('busy',on));
+// Shrinks the picture and prints the date and time on it
+function stamp(source,w,h){
+  const r=Math.min(1,900/Math.max(w,h)),c=document.createElement('canvas');
+  c.width=w*r;c.height=h*r;
+  const x=c.getContext('2d');x.drawImage(source,0,0,c.width,c.height);
+  const text=new Date().toLocaleString('en-IN',{dateStyle:'medium',timeStyle:'short'});
+  const size=Math.round(c.width/22);x.font='bold '+size+'px system-ui';
+  x.fillStyle='#000a';x.fillRect(0,c.height-size*2,x.measureText(text).width+size*1.4,size*2);
+  x.fillStyle='#fff';x.textBaseline='middle';x.fillText(text,size*.7,c.height-size);
+  return new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(new Error('encode')),'image/jpeg',.75));
+}
+async function save(picture){
+  busy(true);$('msg').textContent='Saving…';
+  try{
+    const blob=await picture,k=key(new Date());
+    await write(s=>s.put({blob,at:Date.now()},k));
+    snaps[k]={blob};render();
+    $('msg').textContent='Done. Today is marked ✅';
+  }catch(err){$('msg').textContent='Not saved. Free up some storage and snap again.'}
+  busy(false);
+}
+
+let stream,facing='environment',turn=0;
+function stop(){turn++;stream?.getTracks().forEach(t=>t.stop());stream=null;$('capture').disabled=true}
+async function start(){
+  stop();const mine=turn;
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing}});
+    if(mine!==turn){s.getTracks().forEach(t=>t.stop());return}
+    stream=s;$('video').srcObject=s;
+    if(!$('shoot').open)$('shoot').showModal();
+  }catch(e){
+    if(mine!==turn)return;
+    $('shoot').close();$('live').hidden=true;$('btn').hidden=false;
+    $('msg').textContent='Live view is not available. Tap to use your phone camera.';
+  }
+}
+$('live').onclick=start;
+$('video').onloadedmetadata=()=>$('capture').disabled=false;
+$('flip').onclick=()=>{facing=facing==='user'?'environment':'user';start()};
+$('cancel').onclick=()=>$('shoot').close();
+$('shoot').onclose=stop;
+$('capture').onclick=()=>{
+  const v=$('video'),picture=stamp(v,v.videoWidth,v.videoHeight);
+  $('shoot').close();save(picture);
+};
+$('cam').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  // Only a photo taken just now counts, not an old one from the gallery
+  if(Date.now()-f.lastModified>5*60000){$('msg').textContent='That photo is old. Take a new one.';return}
+  save(createImageBitmap(f).then(b=>stamp(b,b.width,b.height)));
+};
+
+render();
+(async()=>{
+  try{
+    const req=indexedDB.open('gymsnap',1);
+    req.onupgradeneeded=()=>req.result.createObjectStore('snaps');
+    db=await done(req);
+    const [keys,vals]=await Promise.all([done(store('readonly').getAllKeys()),done(store('readonly').getAll())]);
+    keys.forEach((k,i)=>snaps[k]=vals[i]);
+    render();busy(false);
+    $('msg').textContent=snaps[key(new Date())]?'Today is marked ✅':'No snap yet today.';
+    navigator.storage?.persist?.();
+  }catch(e){$('msg').textContent='Storage is blocked. Turn off private browsing and reload.'}
+})();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)$('shoot').close();else render()});
+</script>
+</body>
+</html>
